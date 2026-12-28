@@ -19,19 +19,13 @@ type Computors struct {
 
 func (cs *Computors) UnmarshallFromReader(r io.Reader) error {
 	for {
-		var header RequestResponseHeader
-		headerSize := binary.Size(header)
-		err := binary.Read(r, binary.BigEndian, &header)
+		header, err := readHeader(r)
 		if err != nil {
 			return fmt.Errorf("reading header: %w", err)
 		}
 
 		if header.Type != BroadcastComputors {
-			if header.GetSize() < uint32(headerSize) {
-				return fmt.Errorf("invalid packet size %d from node", header.GetSize())
-			}
-			ignoredbytes := make([]byte, header.GetSize()-uint32(headerSize))
-			_, err := r.Read(ignoredbytes)
+			err = skipPayload(r, header)
 			if err != nil {
 				return fmt.Errorf("reading ignored bytes: %w", err)
 			}

@@ -136,19 +136,13 @@ type TickInfo struct {
 
 func (ti *TickInfo) UnmarshallFromReader(r io.Reader) error {
 	for {
-		var header RequestResponseHeader
-
-		err := binary.Read(r, binary.BigEndian, &header)
+		header, err := readHeader(r)
 		if err != nil {
 			return fmt.Errorf("reading header: %w", err)
 		}
 
-		if header.Type == 0 {
-			if header.GetSize() < uint32(binary.Size(header)) {
-				return fmt.Errorf("invalid packet size %d from node", header.GetSize())
-			}
-			ignoredBytes := make([]byte, header.GetSize()-uint32(binary.Size(header)))
-			_, err := r.Read(ignoredBytes)
+		if header.Type == ExchangePublicPeers {
+			err = skipPayload(r, header)
 			if err != nil {
 				return fmt.Errorf("reading ignored bytes: %w", err)
 			}
