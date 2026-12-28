@@ -262,6 +262,11 @@ func (ts *TransactionStatus) UnmarshallFromReader(r io.Reader) error {
 		return fmt.Errorf("reading tx count: %w", err)
 	}
 
+	// the node never reports more transactions than fit in a tick
+	if ts.TxCount > NumberOfTransactionsPerTick {
+		return fmt.Errorf("invalid tx count %d from node, maximum is %d", ts.TxCount, NumberOfTransactionsPerTick)
+	}
+
 	err = binary.Read(r, binary.LittleEndian, &ts.MoneyFlew)
 	if err != nil {
 		return fmt.Errorf("reading reading money flew: %w", err)
