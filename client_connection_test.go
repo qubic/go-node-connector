@@ -46,13 +46,14 @@ func TestNewClient_closesConnectionWhenPeersFail(t *testing.T) {
 	require.NoError(t, err)
 	defer listener.Close()
 
+	wrongReply := nodePacket(t, types.EndResponse, nil)
 	accepted := make(chan net.Conn, 1)
 	go func() {
 		conn, err := listener.Accept()
 		if err != nil {
 			return
 		}
-		_, _ = conn.Write(nodePacket(t, types.EndResponse, nil))
+		_, _ = conn.Write(wrongReply)
 		accepted <- conn
 	}()
 
@@ -99,6 +100,16 @@ func TestClient_closesConnectionAfterFailedRequest(t *testing.T) {
 	}
 }
 
+func TestClient_closesConnectionAfterFailedWrite(t *testing.T) {
+	client, nodeConn := pipeClient(t)
+	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Millisecond)
+	defer cancel()
+
+	// the node reads nothing, so the write times out
+	require.ErrorIs(t, client.SendRawTransaction(ctx, make([]byte, 100)), os.ErrDeadlineExceeded)
+	requireClosedByClient(t, nodeConn)
+}
+
 func TestClient_keepsConnectionWhenNothingWasSent(t *testing.T) {
 	client, nodeConn := pipeClient(t)
 	go func() {
@@ -123,7 +134,7 @@ func TestClient_Close_twice(t *testing.T) {
 	require.NoError(t, client.Close())
 }
 
-func TestPool_Put_dropsClosedClient(t *testing.T) {
+func TestPool_Get_dropsClosedClient(t *testing.T) {
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
 	require.NoError(t, err)
 	defer listener.Close()
@@ -147,7 +158,7 @@ func TestPool_Put_dropsClosedClient(t *testing.T) {
 	}))
 	defer fetcher.Close()
 
-	// a pool of one: the second Get only works if Put gave the slot back
+	// a pool of one: the next Get only works if the closed client gives its slot back
 	pool, err := NewPoolConnection(PoolConfig{MaxCap: 1, MaxIdle: 1, IdleTimeout: time.Minute,
 		NodeFetcherUrl: fetcher.URL, NodeFetcherTimeout: 5 * time.Second, NodePort: port})
 	require.NoError(t, err)
@@ -165,11 +176,29 @@ func TestPool_Put_dropsClosedClient(t *testing.T) {
 	third, err := pool.Get()
 	require.NoError(t, err)
 	require.Same(t, second, third)
-	require.NoError(t, pool.Close(third))
+
+	// a closed client also has to wake up a Get that waits for a free slot
+	waiting := make(chan *Client, 1)
+	go func() {
+		client, _ := pool.Get()
+		waiting <- client
+	}()
+	time.Sleep(segmentDelay)
+	require.NoError(t, third.Close())
+	require.NoError(t, pool.Put(third))
+	select {
+	case fourth := <-waiting:
+		require.NotNil(t, fourth)
+		require.NotSame(t, third, fourth)
+		require.NoError(t, pool.Close(fourth))
+	case <-time.After(5 * time.Second):
+		t.Fatal("Get is still waiting")
+	}
 }
 
 // answerPrefetch reads nrRequests requests and answers each one with the packets
-// that reply returns for its type.
+// that reply returns for its type. Like a real node, it doesn't tie peers packets to
+// a request.
 func answerPrefetch(nodeConn net.Conn, nrRequests int, reply func(requestType uint8) [][]byte) {
 	var headers []types.RequestResponseHeader
 	for range nrRequests {
@@ -186,7 +215,11 @@ func answerPrefetch(nodeConn net.Conn, nrRequests int, reply func(requestType ui
 	for _, header := range headers {
 		for _, packet := range reply(header.Type) {
 			packet = bytes.Clone(packet)
-			binary.LittleEndian.PutUint32(packet[4:], header.DejaVu)
+			dejaVu := header.DejaVu
+			if packet[3] == types.ExchangePublicPeers {
+				dejaVu = 0
+			}
+			binary.LittleEndian.PutUint32(packet[4:], dejaVu)
 			if _, err := nodeConn.Write(packet); err != nil {
 				return
 			}
@@ -276,4 +309,31 @@ func TestClient_PrefetchTicks_skipsPeersPackets(t *testing.T) {
 	require.NoError(t, err)
 	require.EqualValues(t, 200, result.SystemInfo.Epoch)
 	require.Equal(t, fakeTickInfo, result.TickInfo)
+}
+
+func TestClient_PrefetchOwnedAndPossessedAssets_limitsReplySize(t *testing.T) {
+	const id = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAFXIB"
+	end := nodePacket(t, types.EndResponse, nil)
+	owned := nodePacket(t, types.OwnedAssetsResponse, make([]byte, 872))
+	possessed := nodePacket(t, types.PossessedAssetsResponse, make([]byte, 920))
+
+	prefetch := func(t *testing.T, nrPossessed int) ([]AddressAssets, error) {
+		client, nodeConn := pipeClient(t)
+		go answerPrefetch(nodeConn, 2, func(requestType uint8) [][]byte {
+			if requestType == types.OwnedAssetsRequest {
+				return [][]byte{owned, end}
+			}
+			return append(repeatPacket(possessed, nrPossessed), end)
+		})
+
+		return client.PrefetchOwnedAndPossessedAssets(t.Context(), []string{id})
+	}
+
+	assets, err := prefetch(t, 1000)
+	require.NoError(t, err)
+	require.Len(t, assets[0].Owned, 1)
+	require.Len(t, assets[0].Possessed, 1000)
+
+	_, err = prefetch(t, 5000)
+	require.ErrorContains(t, err, "is larger than")
 }

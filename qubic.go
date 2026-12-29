@@ -400,8 +400,8 @@ func maxResponseSize(requestType uint8) int {
 	case types.TickTransactionsRequest:
 		return types.NumberOfTransactionsPerTick*(headerSize+maxTransactionSize) + headerSize
 	case types.OwnedAssetsRequest, types.PossessedAssetsRequest:
-		// the protocol sets no practical limit, this is enough for about 18,000 assets
-		return 16 * 1024 * 1024
+		// the protocol sets no practical limit, this is enough for about 4,500 records
+		return 4 * 1024 * 1024
 	default:
 		// a single packet, the largest one is the tick data with about 140 KB
 		return 1024 * 1024
