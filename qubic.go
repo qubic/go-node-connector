@@ -9,6 +9,7 @@ import (
 	"io"
 	"math/rand"
 	"net"
+	"sync/atomic"
 	"time"
 
 	"github.com/qubic/go-node-connector/v2/types"
@@ -20,9 +21,15 @@ type ReaderUnmarshaler interface {
 
 var defaultTimeout = 5 * time.Second
 
+// Client sends requests to a node over a single connection.
+//
+// A request that fails after it was sent closes the connection, because the rest
+// of its reply could otherwise be taken for the reply to the next request. Create
+// a new client after such an error.
 type Client struct {
-	conn  net.Conn
-	Peers types.PublicPeers
+	conn   net.Conn
+	closed atomic.Bool
+	Peers  types.PublicPeers
 }
 
 type clientConfig struct {
@@ -57,6 +64,7 @@ func NewClient(ctx context.Context, nodeIP, nodePort string, opts ...Option) (*C
 	if cfg.fetchPeers {
 		c.Peers, err = c.getPeers(ctx)
 		if err != nil {
+			c.Close()
 			return nil, fmt.Errorf("getting Peers: %w", err)
 		}
 	}
@@ -64,6 +72,8 @@ func NewClient(ctx context.Context, nodeIP, nodePort string, opts ...Option) (*C
 	return &c, nil
 }
 
+// NewClientWithConn creates a client that uses conn. The client closes conn when a
+// request fails, see Client.
 func NewClientWithConn(ctx context.Context, conn net.Conn) (*Client, error) {
 	return &Client{conn: conn}, nil
 }
@@ -375,13 +385,37 @@ func (qc *Client) runPrefetchBatch(ctx context.Context, ops []prefetchOp) error 
 	return nil
 }
 
+// maxTransactionSize is the size of a transaction with the largest input that
+// the node accepts (MAX_INPUT_SIZE), including its signature.
+const maxTransactionSize = 80 + 1024 + types.SignatureSize
+
+// maxResponseSize returns how many bytes drainPrefetch buffers at most for the
+// response to a request, including the packet headers.
+func maxResponseSize(requestType uint8) int {
+	headerSize := binary.Size(types.RequestResponseHeader{})
+
+	switch requestType {
+	case types.QuorumTickRequest:
+		return types.NumberOfComputors*(headerSize+binary.Size(types.QuorumTickVote{})) + headerSize
+	case types.TickTransactionsRequest:
+		return types.NumberOfTransactionsPerTick*(headerSize+maxTransactionSize) + headerSize
+	case types.OwnedAssetsRequest, types.PossessedAssetsRequest:
+		// the protocol sets no practical limit, this is enough for about 4,500 records
+		return 4 * 1024 * 1024
+	default:
+		// a single packet, the largest one is the tick data with about 140 KB
+		return 1024 * 1024
+	}
+}
+
 // drainPrefetch reads packets off the connection until every op's full response
 // has been buffered, then decodes each buffer into its dest. The node interleaves
 // packets from different responses, so packets are routed to per-op buffers by the
 // DejaVu nonce echoed in each header and framed by the header's Size field. A
 // multi-packet response (quorum votes, transactions) is complete once its
 // terminating EndResponse arrives; a single-packet response is complete on its
-// data packet. Unsolicited ExchangePublicPeers packets are skipped.
+// data packet. Unsolicited ExchangePublicPeers packets are skipped. A response that
+// is larger than maxResponseSize is an error.
 func (qc *Client) drainPrefetch(ctx context.Context, ops []prefetchOp, byDejaVu map[uint32]*prefetchOp) error {
 	headerSize := binary.Size(types.RequestResponseHeader{})
 
@@ -413,26 +447,30 @@ func (qc *Client) drainPrefetch(ctx context.Context, ops []prefetchOp, byDejaVu 
 		if bodyLen < 0 {
 			return fmt.Errorf("invalid packet size %d for type %d", size, respType)
 		}
-		body := make([]byte, bodyLen)
-		if _, err := io.ReadFull(qc.conn, body); err != nil {
-			return fmt.Errorf("reading packet body for type %d: %w", respType, err)
-		}
 
 		// unsolicited peer-exchange packets aren't tied to any request
-		if respType == types.ExchangePublicPeers {
-			continue
-		}
-
+		isPeers := respType == types.ExchangePublicPeers
 		op, ok := byDejaVu[dejaVu]
-		if !ok {
+		if !ok && !isPeers {
 			return fmt.Errorf("unexpected response: dejaVu %d, type %d", dejaVu, respType)
 		}
-		if op.done {
-			// trailing packet (e.g. EndResponse) for an already-complete response
+		if isPeers || op.done {
+			// op.done: trailing packet (e.g. EndResponse) for an already-complete response
+			if _, err := io.CopyN(io.Discard, qc.conn, int64(bodyLen)); err != nil {
+				return fmt.Errorf("skipping packet body for type %d: %w", respType, err)
+			}
 			continue
 		}
 
 		buf := buffers[dejaVu]
+		if limit := maxResponseSize(op.requestType); buf.Len()+int(size) > limit {
+			return fmt.Errorf("response to request type %d is larger than %d bytes", op.requestType, limit)
+		}
+
+		body := make([]byte, bodyLen)
+		if _, err := io.ReadFull(qc.conn, body); err != nil {
+			return fmt.Errorf("reading packet body for type %d: %w", respType, err)
+		}
 		buf.Write(headerBytes)
 		buf.Write(body)
 
@@ -876,22 +914,7 @@ func (qc *Client) sendRequest(ctx context.Context, requestType uint8, requestDat
 		return fmt.Errorf("serializing request for req type %d: %w", requestType, err)
 	}
 
-	err = qc.writePacketToConn(ctx, packet)
-	if err != nil {
-		return fmt.Errorf("sending packet to qubic conn for req type %d: %w", requestType, err)
-	}
-
-	// if dest is nil then we don't care about the response
-	if dest == nil {
-		return nil
-	}
-
-	err = qc.readPacketIntoDest(ctx, dest)
-	if err != nil {
-		return fmt.Errorf("reading response for req type %d: %w", requestType, err)
-	}
-
-	return nil
+	return qc.exchange(ctx, requestType, packet, dest)
 }
 
 func (qc *Client) sendSmartContractRequest(ctx context.Context, rcf RequestContractFunction, requestType uint8, requestData []byte, dest ReaderUnmarshaler) error {
@@ -900,8 +923,16 @@ func (qc *Client) sendSmartContractRequest(ctx context.Context, rcf RequestContr
 		return fmt.Errorf("serializing request for req type %d: %w", requestType, err)
 	}
 
-	err = qc.writePacketToConn(ctx, packet)
+	return qc.exchange(ctx, requestType, packet, dest)
+}
+
+// exchange sends a request and reads its response into dest. It closes the
+// connection on any error, because the connection is then no longer at the start of
+// a packet, or the response is still to come.
+func (qc *Client) exchange(ctx context.Context, requestType uint8, packet []byte, dest ReaderUnmarshaler) error {
+	err := qc.writePacketToConn(ctx, packet)
 	if err != nil {
+		qc.Close()
 		return fmt.Errorf("sending packet to qubic conn for req type %d: %w", requestType, err)
 	}
 
@@ -912,6 +943,7 @@ func (qc *Client) sendSmartContractRequest(ctx context.Context, rcf RequestContr
 
 	err = qc.readPacketIntoDest(ctx, dest)
 	if err != nil {
+		qc.Close()
 		return fmt.Errorf("reading response for req type %d: %w", requestType, err)
 	}
 
@@ -969,8 +1001,12 @@ func (qc *Client) readPacketIntoDest(ctx context.Context, dest ReaderUnmarshaler
 	return nil
 }
 
-// Close closes the connection
+// Close closes the connection. Closing a client that is already closed does nothing.
 func (qc *Client) Close() error {
+	if qc.closed.Swap(true) {
+		return nil
+	}
+
 	return qc.conn.Close()
 }
 

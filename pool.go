@@ -48,12 +48,26 @@ type Pool struct {
 	chPool pool.Pool
 }
 
+// Get returns an open client from the pool or a new one. Clients that were closed
+// before they were put back are dropped here and not in Put, because only a
+// client that is put back wakes up a Get that waits for a free slot.
 func (p *Pool) Get() (*Client, error) {
-	v, err := p.chPool.Get()
-	if err != nil {
-		return nil, fmt.Errorf("getting qubic pooled client connection: %w", err)
+	for {
+		v, err := p.chPool.Get()
+		if err != nil {
+			return nil, fmt.Errorf("getting qubic pooled client connection: %w", err)
+		}
+
+		c := v.(*Client)
+		if !c.closed.Load() {
+			return c, nil
+		}
+
+		err = p.Close(c)
+		if err != nil {
+			return nil, err
+		}
 	}
-	return v.(*Client), nil
 }
 
 func (p *Pool) Put(c *Client) error {

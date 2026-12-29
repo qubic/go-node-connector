@@ -34,3 +34,7 @@ func main() {
 	fmt.Println(res.Entity.IncomingAmount - res.Entity.OutgoingAmount)
 }
 ```
+
+### Errors
+
+A request that fails after it was sent closes the connection, because a late reply could otherwise be taken for the reply to the next request. Create a new client after such an error. With a `Pool`, call `Pool.Close` instead of `Pool.Put`.
