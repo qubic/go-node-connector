@@ -25,7 +25,12 @@ func (scd *SmartContractData) UnmarshallFromReader(r io.Reader) error {
 		return fmt.Errorf("Invalid header type, expected %d, found %d", ContractFunctionResponse, header.Type)
 	}
 
-	data := make([]byte, header.GetSize()-uint32(binary.Size(header)))
+	size, err := header.payloadSize()
+	if err != nil {
+		return fmt.Errorf("reading data size: %w", err)
+	}
+
+	data := make([]byte, size)
 
 	err = binary.Read(r, binary.LittleEndian, data)
 	if err != nil {
