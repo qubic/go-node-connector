@@ -56,7 +56,12 @@ func (p *Pool) Get() (*Client, error) {
 	return v.(*Client), nil
 }
 
+// Put returns a client to the pool. A closed client is removed from the pool instead.
 func (p *Pool) Put(c *Client) error {
+	if c.closed.Load() {
+		return p.Close(c)
+	}
+
 	err := p.chPool.Put(c)
 	if err != nil {
 		return fmt.Errorf("putting qubic pooled client connection: %w", err)
